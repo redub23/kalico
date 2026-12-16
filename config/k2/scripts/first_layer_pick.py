@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Judge FIRST_LAYER_CAL's pad photos and pick a first-layer Z offset.
+"""Judge the first-layer test pads in the toolhead camera's photos.
 
 Each pad is five touching lines printed at one Z offset. While the nozzle
 is low the pad stays at its widest, the plastic having nowhere else to go;
@@ -8,36 +8,33 @@ once the nozzle rises past the right height the pad starts to narrow. The
 pick is the first pad after the widest that is 2.5% narrower than it. Fitted
 on three runs (PLA, PETG twice), where it matched the user's own pick.
 
-Only Pillow is needed (the K2's python3 has no numpy).
+Only Pillow is needed (the K2's python3 has no numpy). Klipper's
+first_layer module runs `judge` and reads the JSON line it prints.
 
-  first_layer_pick.py pick MATERIAL BASE STEPS [DIR]   judge, then prompt
-  first_layer_pick.py save MATERIAL VALUE [CONFIG]     write overrides.cfg
+  first_layer_pick.py judge MATERIAL BASE STEPS [--layout row|column] [--dir D]
+  first_layer_pick.py save MATERIAL VALUE [CONFIG]   write overrides.cfg
 """
 
 import json
 import os
 import re
 import sys
-import urllib.request
 
 from PIL import Image
 
 CONFIG = "/mnt/UDISK/printer_data/config"
 KNEE = 0.975
 PX_PER_MM = 49.0          # toolhead camera at Z 11
-CENTER = 820              # pad column the photo is aimed at
-ROW_BANDS = ((0, 300), (850, 1150))   # clear of the light's glare
 
 
-def profiles(path):
+def _profiles(img, bands):
     """Per column, the median brightness and median warmth ((R+G)/2 - B)
-    over the glare-free rows. A median ignores the plate's bright specks.
+    over the given row bands. A median ignores the plate's bright specks.
     White filament stands out by brightness, coloured filament by warmth."""
-    img = Image.open(path).convert("RGB")
     w = img.width
     luma = [[] for _ in range(w)]
     warm = [[] for _ in range(w)]
-    for top, bottom in ROW_BANDS:
+    for top, bottom in bands:
         band = img.crop((0, top, w, bottom)).resize((w, 20), Image.BOX)
         data = band.load()
         for x in range(w):
@@ -56,21 +53,36 @@ def profiles(path):
     return out
 
 
-def _median(values):
-    values = sorted(values)
-    return values[len(values) // 2]
+def pad_width(path, layout="row"):
+    """Width of the pad in the photo, across its lines: from the steepest
+    rise to the steepest fall around it, in whichever signal (brightness or
+    warmth) shows the sharper edges for this filament.
 
-
-def pad_width(path):
-    """Width of the pad the photo is aimed at: from the steepest rise left
-    of it to the steepest fall right of it, in whichever signal (brightness
-    or warmth) shows the sharper edges for this filament."""
+    column: pads run front to back; the photo is aimed at the pad, which
+            stands near column 820, with neighbours left and right.
+    row:    pads run left to right along the front of the bed; the pad is a
+            horizontal band whose height in the frame depends on the
+            camera's exact offset, so it is found rather than assumed. The
+            photo is turned a quarter turn so the same column code applies,
+            sampling along the pad clear of the light's glare at its middle.
+    """
+    img = Image.open(path).convert("RGB")
+    if layout == "row":
+        img = img.transpose(Image.Transpose.ROTATE_90)
+        bands = ((340, 620), (980, 1260))   # along the 20 mm pad
+    else:
+        bands = ((0, 300), (850, 1150))
     best = None
-    for p in profiles(path):
+    for p in _profiles(img, bands):
+        if layout == "row":
+            center = max(range(200, len(p) - 200), key=lambda x: p[x])
+        else:
+            center = 820
         d = [0.0] + [(p[x + 1] - p[x - 1]) / 2
                      for x in range(1, len(p) - 1)] + [0.0]
-        left = max(range(CENTER - 260, CENTER - 20), key=lambda x: d[x])
-        right = min(range(CENTER + 20, CENTER + 220), key=lambda x: d[x])
+        left = max(range(max(1, center - 220), center - 15), key=lambda x: d[x])
+        right = min(range(center + 15, min(len(p) - 1, center + 220)),
+                    key=lambda x: d[x])
         span = max(p) - min(p) or 1
         strength = min(d[left], -d[right]) / span
         if best is None or strength > best[0]:
@@ -83,14 +95,14 @@ def pick(widths):
     """First pad after the widest that is KNEE narrower than it. The widest
     is judged on each pad's median with its neighbours, so one pad spoiled by
     a blob or a skip cannot set the reference."""
-    valid = [w is not None for w in widths]
-    if sum(valid) < 5:
+    if sum(w is not None for w in widths) < 5:
         return None, "too few pads measured"
     smoothed = []
     for i in range(len(widths)):
         near = [w for w in widths[max(0, i - 1):i + 2] if w is not None]
         # An end pad has one neighbour: take the lower of the two.
-        smoothed.append(sorted(near)[(len(near) - 1) // 2] if widths[i] is not None else None)
+        smoothed.append(sorted(near)[(len(near) - 1) // 2]
+                        if widths[i] is not None else None)
     imax = max((i for i in range(len(widths)) if smoothed[i] is not None),
                key=lambda i: smoothed[i])
     limit = KNEE * smoothed[imax]
@@ -100,46 +112,22 @@ def pick(widths):
     return None, "no pad narrowed enough: the test range is too low"
 
 
-def moonraker(script):
-    req = urllib.request.Request(
-        "http://127.0.0.1:7125/printer/gcode/script",
-        data=json.dumps({"script": script}).encode(),
-        headers={"Content-Type": "application/json"})
-    urllib.request.urlopen(req, timeout=10).read()
-
-
-def respond(lines):
-    moonraker("\n".join('RESPOND TYPE=command MSG="%s"' % l for l in lines))
-
-
-def cmd_pick(material, base, steps, folder):
+def cmd_judge(material, base, steps, layout, folder):
     material = material.lower()
     steps = [float(s) for s in steps.split(",")]
     widths = []
     for i in range(len(steps)):
         path = os.path.join(folder, "%s_l%d_z11.0.jpg" % (material, i))
-        widths.append(pad_width(path) if os.path.isfile(path) else None)
+        try:
+            widths.append(pad_width(path, layout) if os.path.isfile(path) else None)
+        except Exception:
+            widths.append(None)
     best, problem = pick(widths)
-    report = ", ".join(
-        "l%d %s" % (i, "?" if w is None else "%.2f" % w)
-        for i, w in enumerate(widths))
-    moonraker('RESPOND MSG="First-layer widths (mm): %s"' % report)
-    if best is None:
-        moonraker('RESPOND TYPE=error MSG="No pick: %s"' % problem)
-        return 1
-    value = round(base + steps[best], 3)
-    respond([
-        "action:prompt_begin First-layer result: %s" % material.upper(),
-        "action:prompt_text The camera picks pad l%d: Z offset %.3f "
-        "(now %.3f)." % (best, value, base),
-        "action:prompt_text Save writes variable_offset_%s to overrides.cfg "
-        "and restarts Klipper." % material,
-        "action:prompt_footer_button Cancel|RESPOND TYPE=command "
-        "MSG=action:prompt_end|secondary",
-        "action:prompt_footer_button Save|_FLC_SAVE MATERIAL=%s VALUE=%.3f"
-        "|primary" % (material, value),
-        "action:prompt_show",
-    ])
+    result = {"widths": [None if w is None else round(w, 3) for w in widths],
+              "pick": best, "problem": problem}
+    if best is not None:
+        result["value"] = round(base + steps[best], 3)
+    print(json.dumps(result))
     return 0
 
 
@@ -175,11 +163,19 @@ def cmd_save(material, value, config=CONFIG):
 
 
 def main(argv):
-    if len(argv) >= 4 and argv[1] == "pick":
-        folder = argv[5] if len(argv) > 5 else os.path.join(CONFIG, "first_layer")
-        return cmd_pick(argv[2], float(argv[3]), argv[4], folder)
-    if len(argv) >= 4 and argv[1] == "save":
-        return cmd_save(argv[2], argv[3], *(argv[4:5]))
+    args = argv[1:]
+    if len(args) >= 4 and args[0] == "judge":
+        layout, folder = "row", os.path.join(CONFIG, "first_layer")
+        rest = args[4:]
+        while rest:
+            flag = rest.pop(0)
+            if flag == "--layout" and rest:
+                layout = rest.pop(0)
+            elif flag == "--dir" and rest:
+                folder = rest.pop(0)
+        return cmd_judge(args[1], float(args[2]), args[3], layout, folder)
+    if len(args) >= 3 and args[0] == "save":
+        return cmd_save(args[1], args[2], *(args[3:4]))
     print(__doc__)
     return 2
 
